@@ -8,7 +8,10 @@ A web UI for the podman pods and containers of every user on one server. Python 
   ports, CPU and memory, details (environment values hidden) and the systemd unit. Start, stop, restart.
   A stack whose pod does not exist (stopped through its unit, or failing to start) stays listed from its unit,
   with systemd's retry count and podman's last error.
-- **Logs.** Last 200 / 1000 / 5000 lines, live follow, line filter, download.
+- **Logs.** Last 200 / 1000 / 5000 lines, live follow, line filter, download. Per container, its own
+  output (with exit code, OOM kill and podman's error when it is not running) or the systemd journal of
+  its unit, which also shows why podman could not start it and outlives a container its unit removed.
+  The stack menu opens the journal of the pod's unit; a failing stack shows its last error inline.
 - **Start on boot.** A toggle per stack. With no unit yet it runs `podman generate systemd --new` first.
 - **Updates.**
   - *Public images:* the registry digest of the tag (for this host's architecture) is compared with the

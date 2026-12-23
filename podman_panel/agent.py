@@ -535,16 +535,46 @@ class Panel:
 
     # -- read-only views
     def logs(self, q):
+        """A container's output (podman logs), or with `unit` its systemd journal: the journal also has
+        podman's own errors from starting it, and outlives a container that its unit removed (--rm)."""
         acc = self.account(q.get("account"))
-        name = q.get("container", "")
-        if not host.valid_name(name):
-            raise ApiError("bad container")
         try:
             tail = str(min(max(int(q.get("tail") or 300), 10), 10000))
         except ValueError:
             raise ApiError("bad tail")
+        unit = q.get("unit")
+        if unit is not None:
+            if not host.valid_name(unit) or not unit.endswith(".service"):
+                raise ApiError("bad unit")
+            argv = ["journalctl", "--no-pager", "-o", "short-iso", "-n", tail, "-u", unit]
+            if not acc.rootful:
+                argv.insert(1, "--user")
+            r = acc.run(argv, timeout=30)
+            return {"output": r.stdout + r.stderr}
+        name = q.get("container", "")
+        if not host.valid_name(name):
+            raise ApiError("bad container")
         r = acc.run(["podman", "logs", "--tail", tail, "--timestamps", "--", name], timeout=30)
-        return {"output": r.stdout + r.stderr}
+        return {"output": r.stdout + r.stderr, "state": self._exit_state(acc, name)}
+
+    @staticmethod
+    def _exit_state(acc, name):
+        """Why a container is not running: exit code, OOM kill, podman's error. None while it runs."""
+        try:
+            data = acc.podman_json("container", "inspect", "--", name, timeout=20)
+        except host.CommandError:
+            return None
+        s = (data[0] if data else {}).get("State") or {}
+        if not s or s.get("Running"):
+            return None
+        parts = [f"{s.get('Status') or 'stopped'}, exit code {s.get('ExitCode', '?')}"]
+        if s.get("FinishedAt") and not str(s["FinishedAt"]).startswith("0001"):
+            parts.append(f"at {s['FinishedAt']}")
+        if s.get("OOMKilled"):
+            parts.append("killed: out of memory")
+        if s.get("Error"):
+            parts.append(f"error: {s['Error']}")
+        return " · ".join(parts)
 
     def stats(self, q):
         acc = self.account(q.get("account"))

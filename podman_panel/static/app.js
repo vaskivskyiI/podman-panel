@@ -226,8 +226,8 @@ function stackCard(st) {
       <td>${pill(running ? "ok" : "off", c.state)} ${health} ${c.with_pod === false ? pill("warn", "won't start with pod") : ""}<div class="muted small">${esc(c.status)}</div></td>
       <td class="mono">${esc(ports) || '<span class="muted">—</span>'}</td>
       <td class="mono small">${s ? esc(s.cpu) + "<br>" + esc(s.mem) : '<span class="muted">—</span>'}</td>
-      <td style="text-align:right;white-space:nowrap">${c.placeholder ? "" : `<button class="btn sm" data-act="logs" data-account="${esc(st.account)}" data-container="${esc(c.name)}">Logs</button>
-      <button class="btn sm" data-act="inspect" data-account="${esc(st.account)}" data-container="${esc(c.name)}">Details</button>`} ${ctrMenu}</td></tr>`;
+      <td style="text-align:right;white-space:nowrap"><button class="btn sm" data-act="logs" data-account="${esc(st.account)}" data-container="${c.placeholder ? "" : esc(c.name)}" data-unit="${esc(c.unit || "")}" data-title="${esc(c.name)}">Logs</button>
+      ${c.placeholder ? "" : `<button class="btn sm" data-act="inspect" data-account="${esc(st.account)}" data-container="${esc(c.name)}">Details</button>`} ${ctrMenu}</td></tr>`;
   }).join("");
   return `<section class="stack">
     <div class="stack-head">
@@ -244,13 +244,16 @@ function stackCard(st) {
               ${s.update_arg ? `<button data-act="op" data-op="run_script" data-script="${esc(s.path)}" data-arg="update" ${k}>Run ${esc(s.path.split("/").pop())} update</button>` : ""}`).join("")}
             ${st.scripts.length ? "<hr>" : ""}
             ${st.rollback.length && unit ? `<button data-act="op" data-op="rollback" data-images="${esc(st.rollback.join(", "))}" ${k}>Roll back to previous image</button><hr>` : ""}
-            ${unit ? `<button data-act="unit" data-account="${esc(st.account)}" data-unit="${esc(unit.name)}">View systemd unit</button>` : ""}
+            ${unit ? `<button data-act="logs" data-account="${esc(st.account)}" data-container="" data-unit="${esc(unit.name)}" data-title="${esc(st.name)}">systemd journal</button>
+              <button data-act="unit" data-account="${esc(st.account)}" data-unit="${esc(unit.name)}">View systemd unit</button>` : ""}
             ${unit && unit.active !== "active" && st.running ? `<button data-act="op" data-op="adopt" ${k}>Restart under systemd</button>` : ""}
             <button data-act="op" data-op="regenerate_unit" ${k}>Regenerate systemd unit</button>
             ${!st.running ? `<hr><button class="danger" data-act="op" data-op="remove" ${k}>Remove ${st.kind}</button>` : ""}
           </div></div>
       </div>
     </div>
+    ${unit && unit.error ? `<div class="small" style="padding:8px 16px 0"><span class="err">${esc(unit.error)}</span>
+      <button class="btn sm" data-act="logs" data-account="${esc(st.account)}" data-container="" data-unit="${esc(unit.name)}" data-title="${esc(st.name)}">systemd journal</button></div>` : ""}
     <div class="stack-body table-wrap"><table class="ctr-table"><thead><tr><th>Container</th><th>State</th><th>Ports</th><th>CPU / Mem</th><th></th></tr></thead><tbody>${rows || `<tr><td colspan="5" class="muted">No containers</td></tr>`}</tbody></table></div>
     ${st.scripts.length ? `<div class="muted small" style="padding:6px 16px 10px">Script: <code>${esc(st.scripts.map((s) => s.path).join(", "))}</code>${st.sources.length ? ` · source: <code>${esc(st.sources.join(", "))}</code>` : ""}</div>` : ""}
   </section>`;
@@ -460,7 +463,7 @@ document.addEventListener("click", async (e) => {
     case "goto-account": filter.account = d.account; setTab("stacks"); break;
     case "job": showJob(+d.job); break;
     case "cancel-job": api(`jobs/${d.job}/cancel`, {}).catch((err) => toast(err.message, true)); break;
-    case "logs": showLogs(d.account, d.container); break;
+    case "logs": showLogs(d.account, d.container, d.unit, d.title); break;
     case "audit": showAudit(); break;
     case "update-all": {
       if (!confirm("Update every stack with an available update? They run one after another per account, each recreated with short downtime. Previous images are kept for rollback.")) break;
@@ -503,16 +506,22 @@ document.addEventListener("input", (e) => {
 });
 
 let logTimer = null;
-function showLogs(account, container) {
+// A container's own output, or the journal of its systemd unit: the journal also shows why podman could not
+// start it, and still has its history once the unit has removed the container.
+function showLogs(account, container, unit, title) {
   clearInterval(logTimer);
-  modal(`Logs: ${container}`, `<div class="toolbar">
+  const sources = [container && ["container", "Container output"], unit && ["unit", "systemd journal"]].filter(Boolean);
+  modal(`Logs: ${title || container}`, `<div class="toolbar">
+      ${sources.length > 1 ? `<select id="log-src" aria-label="Source">${sources.map(([v, l]) => `<option value="${v}">${l}</option>`).join("")}</select>` : `<span class="muted small">${sources[0][1]}</span>`}
       <select id="log-tail" aria-label="Lines">${[200, 1000, 5000].map((n) => `<option value="${n}">Last ${n} lines</option>`).join("")}</select>
       <input id="log-filter" placeholder="Filter lines" aria-label="Filter lines">
       <label class="switch"><input type="checkbox" id="log-follow">Follow</label>
       <span class="spacer"></span>
       <button class="btn sm" id="log-refresh">Refresh</button><button class="btn sm" id="log-save">Download</button></div>
+    <div id="log-state" class="muted small hidden" style="margin-bottom:6px"></div>
     <pre class="out" id="log-out">Loading…</pre>`);
   let raw = "";
+  const src = () => ($("#log-src") || {}).value || sources[0][0];
   const show = () => {
     const o = $("#log-out");
     if (!o) return;
@@ -522,12 +531,19 @@ function showLogs(account, container) {
     if (atBottom) o.scrollTop = o.scrollHeight;
   };
   const load = async () => {
-    try { raw = (await api(`logs?account=${encodeURIComponent(account)}&container=${encodeURIComponent(container)}&tail=${$("#log-tail").value}`)).output; }
+    const what = src() === "unit" ? `unit=${encodeURIComponent(unit)}` : `container=${encodeURIComponent(container)}`;
+    let state = null;
+    try { const r = await api(`logs?account=${encodeURIComponent(account)}&${what}&tail=${$("#log-tail").value}`); raw = r.output; state = r.state; }
     catch (err) { raw = err.message; }
+    const s = $("#log-state");
+    if (!s) return;
+    s.textContent = state ? `Not running: ${state}` : "";
+    s.classList.toggle("hidden", !state);
     show();
   };
   $("#log-refresh").addEventListener("click", load);
   $("#log-tail").addEventListener("change", load);
+  if ($("#log-src")) $("#log-src").addEventListener("change", () => load().then(() => { const o = $("#log-out"); if (o) o.scrollTop = o.scrollHeight; }));
   $("#log-filter").addEventListener("input", show);
   $("#log-follow").addEventListener("change", (e) => {
     clearInterval(logTimer);
@@ -536,7 +552,7 @@ function showLogs(account, container) {
   $("#log-save").addEventListener("click", () => {
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([raw], { type: "text/plain" }));
-    a.download = `${container}-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.log`;
+    a.download = `${title || container}-${src()}-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.log`;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   });
